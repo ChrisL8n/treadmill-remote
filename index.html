@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Treadmill Remote</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; text-align: center; }
+  button { width: 100%; font-size: 28px; padding: 26px 0; margin: 6px 0; border: 0; border-radius: 16px; background: #555; color: #fff; touch-action: manipulation; }
+  #stop { background: #c62828; font-size: 36px; padding: 40px 0; }
+  .row { display: flex; gap: 12px; }
+</style>
+</head>
+<body>
+<p id="info">Not connected</p>
+<button id="connect">Connect</button>
+<button id="start">Start / Pause</button>
+<div class="row"><button id="slower">&minus; Slower</button><button id="faster">Faster +</button></div>
+<button id="stop">STOP</button>
+<script>
+// Protocol adapted from github.com/peteh/pacekeeper (GPL-3.0). Not tested on real hardware.
+const USE_MPH = true, STEP = USE_MPH ? 160 : 100, MIN = 1000; // speed = km/h x 1000
+let writer = null, target = MIN, max = 6000, state = 0;       // state: 0 stopped, 8 running, 16 paused, 24 countdown
+const $ = id => document.getElementById(id);
+const say = text => $('info').textContent = text;
+
+function onStatus(event) {
+  const d = event.target.value;
+  if (d.byteLength < 31) return;
+  target = d.getUint16(5);
+  state = d.getUint8(26) & 24;
+  if (d.getUint16(27) >= MIN) max = d.getUint16(27);
+  const speed = d.getUint16(3) / (USE_MPH ? 1609.34 : 1000);
+  say(`${speed.toFixed(1)} ${USE_MPH ? 'mph' : 'km/h'}`);
+}
+
+// cmd: 4 = start / set speed, 2 = pause, 0 = stop
+async function send(cmd, speed) {
+  if (!writer) return say('Not connected');
+  const p = new Uint8Array(23), v = new DataView(p.buffer);
+  p[0] = 0x6A; p[1] = 0x17;
+  v.setUint16(6, speed);
+  p[8] = speed ? 5 : 1;
+  p[10] = 80;
+  p[12] = USE_MPH ? cmd | 8 : cmd;
+  v.setBigUint64(13, 58965456623n);
+  for (let i = 1; i <= 20; i++) p[21] ^= p[i];
+  p[22] = 0x43;
+  try { await writer.writeValue(p); }
+  catch (e) { say('Send failed: use the power switch if needed'); }
+}
+
+$('connect').onclick = async () => {
+  if (!navigator.bluetooth) return say('Open this page in the Bluefy app');
+  try {
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'PitPat' }, { namePrefix: 'PITPAT' }],
+      optionalServices: [0xffff]
+    });
+    device.addEventListener('gattserverdisconnected', () => { writer = null; say('Disconnected'); });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(0xffff);
+    const notifier = await service.getCharacteristic(0xff02);
+    notifier.addEventListener('characteristicvaluechanged', onStatus);
+    await notifier.startNotifications();
+    writer = await service.getCharacteristic(0xff01);
+    say('Connected');
+  } catch (e) { say('Could not connect: ' + e.message); }
+};
+
+$('stop').onclick = () => send(0, 0);
+$('start').onclick = () => {
+  if (state === 8) send(2, 0);
+  else if (state !== 24) send(4, MIN);
+};
+function change(step) {
+  if (state !== 8) return;
+  target = Math.min(max, Math.max(MIN, target + step));
+  send(4, target);
+}
+$('faster').onclick = () => change(STEP);
+$('slower').onclick = () => change(-STEP);
+</script>
+</body>
+</html>
