@@ -13,7 +13,7 @@
 </style>
 </head>
 <body>
-<p id="info">Not connected</p>
+<p id="info">Not connected (version 2)</p>
 <button id="connect">Connect</button>
 <button id="start">Start / Pause</button>
 <div class="row"><button id="slower">&minus; Slower</button><button id="faster">Faster +</button></div>
@@ -53,20 +53,24 @@ async function send(cmd, speed) {
 
 $('connect').onclick = async () => {
   if (!navigator.bluetooth) return say('Open this page in the Bluefy app');
+  let step = 'choosing device';
   try {
     const device = await navigator.bluetooth.requestDevice({
-      filters: [{ namePrefix: 'PitPat' }, { namePrefix: 'PITPAT' }],
+      acceptAllDevices: true,
       optionalServices: [0xffff]
     });
     device.addEventListener('gattserverdisconnected', () => { writer = null; say('Disconnected'); });
+    step = 'connecting to ' + (device.name || 'unnamed device');
     const server = await device.gatt.connect();
+    step = 'finding treadmill service';
     const service = await server.getPrimaryService(0xffff);
+    step = 'starting status updates';
     const notifier = await service.getCharacteristic(0xff02);
     notifier.addEventListener('characteristicvaluechanged', onStatus);
     await notifier.startNotifications();
     writer = await service.getCharacteristic(0xff01);
     say('Connected');
-  } catch (e) { say('Could not connect: ' + e.message); }
+  } catch (e) { say(`Failed while ${step}: ${(e && e.message) || String(e)}`); }
 };
 
 $('stop').onclick = () => send(0, 0);
