@@ -13,101 +13,121 @@
 </style>
 </head>
 <body>
-<p id="info">Not connected (version 3)</p>
+<p id="info">Disconnected (version 4)</p>
 <button id="connect">Connect</button>
 <button id="start">Start / Pause</button>
 <div class="row"><button id="slower">&minus; Slower</button><button id="faster">Faster +</button></div>
 <button id="stop">STOP</button>
 <p id="log" style="font:12px monospace;word-break:break-all"></p>
 <script>
-// Protocol adapted from github.com/peteh/pacekeeper (GPL-3.0). Not tested on real hardware.
-const USE_MPH = true, STEP = USE_MPH ? 160 : 100, MIN = 1000; // speed = km/h x 1000
-let writer = null, target = MIN, max = 6000, state = 0;       // state: 0 stopped, 8 running, 16 paused, 24 countdown
+// Protocol adapted from github.com/scphyle/ha-pitpat-treadmill (GPL-3.0).
+let device = null, writer = null, pending = null, busy = false, counter = 0, connecting = false;
+let imperial = null, state = 0, target = 1000, max = 0; // state: 0 stopped, 8 running, 16 paused, 24 countdown
+const POLL = [0x6a, 0x05, 0xfd, 0xf8, 0x43];
 const $ = id => document.getElementById(id);
 const say = text => $('info').textContent = text;
 
-function onStatus(event) {
-  const d = event.target.value;
-  const bytes = new Uint8Array(d.buffer, d.byteOffset, d.byteLength);
-  $('log').textContent = `Service ${service_id.toString(16)}: ` +
-    Array.from(bytes, b => b.toString(16).padStart(2, '0')).join(' ');
-  flush();
-  if (d.byteLength < 31) return;
-  target = d.getUint16(5);
-  state = d.getUint8(26) & 24;
-  if (d.getUint16(27) >= MIN) max = d.getUint16(27);
-  const speed = d.getUint16(3) / (USE_MPH ? 1609.34 : 1000);
-  say(`${speed.toFixed(1)} ${USE_MPH ? 'mph' : 'km/h'}`);
+// Every message is wrapped as: 4D 00 counter length, then the message
+function wrap(inner) {
+  counter = (counter + 1) & 0xFF;
+  return new Uint8Array([0x4D, 0x00, counter, inner.length, ...inner]);
 }
 
-// cmd: 4 = start / set speed, 2 = pause, 0 = stop
-let pending = null, busy = false, service_id = 0;
-const HEARTBEAT = new Uint8Array([0x6a, 0x05, 0xfd, 0xf8, 0x43]);
-
-function send(cmd, speed, setting = false) {
-  if (!writer) return say('Not connected');
+// cmd: 4 = start / set speed, 2 = pause, 0 = stop. Speed is thousandths of the panel unit.
+function command(cmd, speed, ramp) {
   const p = new Uint8Array(23), v = new DataView(p.buffer);
   p[0] = 0x6A; p[1] = 0x17;
   v.setUint16(6, speed);
-  p[8] = setting ? 5 : 1;
+  p[8] = ramp;
   p[10] = 80;
-  p[12] = USE_MPH ? cmd | 8 : cmd;
+  p[12] = imperial ? cmd | 8 : cmd;
   v.setBigUint64(13, 58965456623n);
   for (let i = 1; i <= 20; i++) p[21] ^= p[i];
   p[22] = 0x43;
-  pending = p;      // goes out in reply to the next status message
-  if (cmd === 0) flush();
+  return p;
 }
 
-// The treadmill expects a reply to each status message, or it disconnects
-async function flush() {
+// Sends the waiting command, or a "still here" message
+async function tick() {
   if (!writer || busy) return;
   busy = true;
-  const packet = pending || HEARTBEAT;
+  const item = pending;
   try {
-    await writer.writeValue(packet);
-    if (pending === packet) pending = null;
-  } catch (e) { $('log').textContent = 'Send failed: ' + ((e && e.message) || e); }
+    await writer.writeValue(wrap(item || POLL));
+    if (pending === item) pending = null;
+  } catch (e) {}
   busy = false;
+}
+setInterval(tick, 300);
+
+function onStatus(event) {
+  const v = event.target.value;
+  const all = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (all.length >= 35 && all[0] === 0x4D) {
+    const d = new DataView(all.buffer, all.byteOffset + 4, all.length - 4);
+    const flags = d.getUint8(26);
+    imperial = (flags & 128) !== 0;
+    state = flags & 24;
+    target = d.getUint16(5);
+    max = d.getUint16(27);
+    const name = { 0: 'Stopped', 8: 'Running', 16: 'Paused', 24: 'Starting' }[state];
+    say(`${name}: ${(d.getUint16(3) / 1000).toFixed(1)} ${imperial ? 'mph' : 'km/h'}`);
+    $('log').textContent = Array.from(all, b => b.toString(16).padStart(2, '0')).join(' ');
+  }
+  tick();
+}
+
+async function open() {
+  if (connecting) return;
+  connecting = true;
+  try {
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(0xffff);
+    const notifier = await service.getCharacteristic(0xff02);
+    const w = await service.getCharacteristic(0xff01);
+    notifier.addEventListener('characteristicvaluechanged', onStatus);
+    await notifier.startNotifications();
+    writer = w; busy = false;
+  } finally { connecting = false; }
+}
+
+// This treadmill drops the link now and then, so reconnect automatically
+async function dropped() {
+  writer = null;
+  if (pending && pending[12] & 7) pending = null; // never replay an old start or speed command
+  for (let i = 1; i <= 5; i++) {
+    say(`Reconnecting (${i})`);
+    try { return await open(); }
+    catch (e) { await new Promise(r => setTimeout(r, 1000)); }
+  }
+  say('Disconnected: use the power switch if needed, or tap Connect');
 }
 
 $('connect').onclick = async () => {
-  if (!navigator.bluetooth) return say('Open this page in the Bluefy app');
-  let step = 'choosing device';
+  if (!navigator.bluetooth) return say('Open this page in BLE Link');
   try {
-    const device = await navigator.bluetooth.requestDevice({
-      acceptAllDevices: true,
-      optionalServices: [0xfba0, 0xffff]
-    });
-    device.addEventListener('gattserverdisconnected', () => { writer = null; pending = null; say('Disconnected'); });
-    step = 'connecting to ' + (device.name || 'unnamed device');
-    const server = await device.gatt.connect();
-    step = 'finding treadmill service';
-    let service;
-    try { service = await server.getPrimaryService(0xfba0); service_id = 0xfba0; }
-    catch (e) { service = await server.getPrimaryService(0xffff); service_id = 0xffff; }
-    step = 'starting status updates';
-    const notifier = await service.getCharacteristic(service_id === 0xfba0 ? 0xfba2 : 0xff02);
-    notifier.addEventListener('characteristicvaluechanged', onStatus);
-    writer = await service.getCharacteristic(service_id === 0xfba0 ? 0xfba1 : 0xff01);
-    pending = null; busy = false;
-    await notifier.startNotifications();
-    say('Connected');
-  } catch (e) { say(`Failed while ${step}: ${(e && e.message) || String(e)}`); }
+    pending = null;
+    device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: [0xffff] });
+    device.addEventListener('gattserverdisconnected', dropped);
+    say('Connecting');
+    await open();
+  } catch (e) { say('Could not connect: ' + ((e && e.message) || e)); }
 };
 
-$('stop').onclick = () => send(0, MIN);
+const ready = () => writer && imperial !== null;
+$('stop').onclick = () => { pending = command(0, 0, 1); tick(); };
 $('start').onclick = () => {
-  if (state === 8) send(2, MIN);
-  else if (state !== 24) send(4, MIN);
+  if (!ready() || state === 24) return;
+  pending = state === 8 ? command(2, 0, 1) : command(4, 1000, 1);
 };
 function change(step) {
-  if (state !== 8) return;
-  target = Math.min(max, Math.max(MIN, target + step));
-  send(4, target, true);
+  if (!ready() || state !== 8) return;
+  target = Math.max(1000, target + step);
+  if (max >= 1000) target = Math.min(max, target);
+  pending = command(4, target, 5);
 }
-$('faster').onclick = () => change(STEP);
-$('slower').onclick = () => change(-STEP);
+$('faster').onclick = () => change(100);
+$('slower').onclick = () => change(-100);
 </script>
 </body>
 </html>
